@@ -8,7 +8,7 @@ import re
 import stat
 import tarfile
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from .errors import ArboristError
 from .git import git_text, git_bytes, git_ok, run_git
@@ -27,61 +27,70 @@ def make_timestamp() -> str:
     return time.strftime("%Y%m%dT%H%M%S") + f"{int(time.time() * 1_000_000) % 1_000_000:06d}"
 
 
-def _should_skip_dir(name: str, archive_all: bool) -> bool:
-    return (not archive_all) and name in SKIP_DIRS
+def _size(abspath: str) -> int:
+    if os.path.isdir(abspath) and not os.path.islink(abspath):
+        return sum(
+            os.lstat(os.path.join(root, name)).st_size
+            for root, _dirs, files in os.walk(abspath)
+            for name in files
+        )
+    return os.lstat(abspath).st_size
 
 
-def _should_skip_file(abspath: str, archive_max_file: int, archive_all: bool) -> bool:
-    if archive_all:
-        return False
-    try:
+def select_files(
+    files: List[str], wt_path: str, archive_max_file: int, archive_all: bool
+) -> Tuple[List[str], List[dict]]:
+    """Split untracked and ignored paths into those to archive and those left out.
+
+    Every path ends up in one of the two lists, so nothing is dropped unseen.
+    """
+    keep: List[str] = []
+    skipped: List[dict] = []
+
+    def skip(rel: str, reason: str) -> None:
+        skipped.append({"path": rel, "bytes": _size(os.path.join(wt_path, rel)), "reason": reason})
+
+    def visit(rel: str) -> None:
+        abspath = os.path.join(wt_path, rel)
         st = os.lstat(abspath)
-    except OSError:
-        return True
-    if stat.S_ISREG(st.st_mode) and st.st_size > archive_max_file:
-        return True
-    return False
+        if stat.S_ISDIR(st.st_mode):
+            if not archive_all and os.path.basename(rel) in SKIP_DIRS:
+                skip(rel, "skipped directory")
+                return
+            for name in sorted(os.listdir(abspath)):
+                visit(os.path.join(rel, name))
+        elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            if not archive_all and st.st_size > archive_max_file:
+                skip(rel, "larger than --archive-max-file")
+            else:
+                keep.append(rel)
+        else:
+            skip(rel, "not a regular file")
 
-
-def _yield_files(rel: str, wt_path: str, archive_max_file: int, archive_all: bool):
-    abspath = os.path.join(wt_path, rel)
-    if not archive_all:
-        parts = rel.replace("\\", "/").split("/")
-        if any(p in SKIP_DIRS for p in parts):
-            return
+    skip_roots: Dict[str, None] = {}
     try:
-        st = os.lstat(abspath)
-    except OSError:
-        return
-    if stat.S_ISDIR(st.st_mode):
-        for root, dirs, files in os.walk(abspath):
-            dirs[:] = [d for d in dirs if not _should_skip_dir(d, archive_all)]
-            for name in files:
-                fp = os.path.join(root, name)
-                if _should_skip_file(fp, archive_max_file, archive_all):
-                    continue
-                yield fp, os.path.relpath(fp, wt_path)
-    else:
-        if _should_skip_file(abspath, archive_max_file, archive_all):
-            return
-        yield abspath, rel
+        for rel in dict.fromkeys(os.path.normpath(f) for f in files):
+            parts = rel.split(os.sep)
+            at = next((i for i, part in enumerate(parts[:-1]) if part in SKIP_DIRS), None)
+            if at is not None and not archive_all:
+                skip_roots[os.sep.join(parts[: at + 1])] = None
+            else:
+                visit(rel)
+        for rel in skip_roots:
+            skip(rel, "skipped directory")
+    except OSError as exc:
+        raise ArboristError(f"cannot read a file that needs an archive: {exc}") from exc
+    return keep, skipped
 
 
-def build_tarball(
-    files: List[str],
-    wt_path: str,
-    out_path: str,
-    archive_max_file: int,
-    archive_all: bool,
-) -> None:
-    """Create a gzipped tarball of untracked + ignored files."""
-    with tarfile.open(out_path, "w:gz") as tar:
-        for rel in files:
-            for abspath, arcname in _yield_files(rel, wt_path, archive_max_file, archive_all):
-                try:
-                    tar.add(abspath, arcname=arcname, recursive=False)
-                except OSError:
-                    continue
+def build_tarball(files: List[str], wt_path: str, out_path: str) -> None:
+    """Create a gzipped tarball; fail when any file cannot be read."""
+    try:
+        with tarfile.open(out_path, "w:gz") as tar:
+            for rel in files:
+                tar.add(os.path.join(wt_path, rel), arcname=rel, recursive=False)
+    except OSError as exc:
+        raise ArboristError(f"cannot archive a file: {exc}") from exc
 
 
 def create_archive(
@@ -91,8 +100,28 @@ def create_archive(
     archive_all: bool,
     untracked_files: Optional[List[str]] = None,
     ignored_files: Optional[List[str]] = None,
-) -> str:
-    """Create a full archive for a plan entry; return the archive directory path."""
+    drop_unarchived: bool = False,
+) -> Tuple[str, List[dict]]:
+    """Archive a plan entry; return the archive directory and what was left out.
+
+    Refuses before writing anything when content would be left out, unless
+    ``drop_unarchived`` is set.
+    """
+    files, skipped = select_files(
+        [*(untracked_files or []), *(ignored_files or [])],
+        entry["path"],
+        archive_max_file,
+        archive_all,
+    )
+    if skipped and not drop_unarchived:
+        shown = ", ".join(item["path"] for item in skipped[:3])
+        more = f" and {len(skipped) - 3} more" if len(skipped) > 3 else ""
+        total = sum(item["bytes"] for item in skipped)
+        raise ArboristError(
+            f"{total} bytes would not be archived: {shown}{more}; "
+            "use --archive-all to keep them or --drop-unarchived to delete them"
+        )
+
     timestamp = make_timestamp()
     worktree_name = sanitize_name(os.path.basename(entry["path"].rstrip("/\\")))
     token = f"{worktree_name}-{timestamp}"
@@ -116,29 +145,19 @@ def create_archive(
         "ref": ref,
         "timestamp": timestamp,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "skipped": skipped,
     }
     with open(os.path.join(out_dir, "meta.json"), "w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=2)
         fh.write("\n")
 
     # Tracked changes as a binary patch.
-    patch = git_bytes(["diff", "HEAD", "--binary"], cwd=entry["path"], check=False)
+    patch = git_bytes(["diff", "HEAD", "--binary"], cwd=entry["path"])
     with open(os.path.join(out_dir, "tracked.patch"), "wb") as fh:
         fh.write(patch)
 
-    # Untracked + ignored files as a tarball (live lists from the re-check).
-    files: List[str] = list(untracked_files if untracked_files is not None else [])
-    for rel in (ignored_files or []):
-        if rel not in files:
-            files.append(rel)
-    build_tarball(
-        files,
-        entry["path"],
-        os.path.join(out_dir, "untracked.tar.gz"),
-        archive_max_file,
-        archive_all,
-    )
-    return out_dir
+    build_tarball(files, entry["path"], os.path.join(out_dir, "untracked.tar.gz"))
+    return out_dir, skipped
 
 
 def audit_line(record: Dict) -> str:
@@ -153,18 +172,29 @@ def load_meta(archive_path: str) -> Dict:
         return json.load(fh)
 
 
-def _safe_extract(tar: tarfile.TarFile, dest: str) -> None:
-    dest_real = os.path.realpath(dest)
+def _check_members(tar: tarfile.TarFile) -> None:
+    """Refuse an archive that names anything outside the worktree."""
     for member in tar.getmembers():
-        if member.name.startswith("/") or member.name.startswith("\\"):
-            continue
-        parts = member.name.replace("\\", "/").split("/")
-        if ".." in parts:
-            continue
-        resolved = os.path.realpath(os.path.join(dest, member.name))
-        if resolved != dest_real and not resolved.startswith(dest_real + os.sep):
-            continue
-    tar.extractall(dest)
+        names = [member.name] + ([member.linkname] if member.islnk() else [])
+        for name in names:
+            if os.path.isabs(name) or ".." in name.replace("\\", "/").split("/"):
+                raise ArboristError(f"unsafe path in archive: {name!r}")
+        if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
+            raise ArboristError(f"unsupported file type in archive: {member.name!r}")
+
+
+def _safe_extract(tar: tarfile.TarFile, dest: str) -> None:
+    """Extract without following a link that leads out of *dest*."""
+    _check_members(tar)
+    dest_real = os.path.realpath(dest)
+    trusted = {"filter": "fully_trusted"} if hasattr(tarfile, "fully_trusted_filter") else {}
+    for member in tar.getmembers():
+        for name in [member.name] + ([member.linkname] if member.islnk() else []):
+            path = os.path.join(dest_real, name)
+            parent = os.path.realpath(os.path.dirname(path))
+            if os.path.commonpath([dest_real, parent]) != dest_real or os.path.islink(path):
+                raise ArboristError(f"archive path passes through a link: {name!r}")
+        tar.extract(member, dest_real, **trusted)
 
 
 def restore_archive(archive_path: str, target_path: Optional[str] = None) -> str:
@@ -182,6 +212,11 @@ def restore_archive(archive_path: str, target_path: Optional[str] = None) -> str
 
     if os.path.exists(target) and os.listdir(target):
         raise ArboristError(f"refusing to restore over non-empty path: {target}")
+
+    tarball_path = os.path.join(archive_path, "untracked.tar.gz")
+    if os.path.isfile(tarball_path):
+        with tarfile.open(tarball_path, "r:gz") as tar:
+            _check_members(tar)
 
     # Resolve the saved ref (preferred) or fall back to the saved commit.
     ref = meta.get("ref")
@@ -208,7 +243,6 @@ def restore_archive(archive_path: str, target_path: Optional[str] = None) -> str
             if proc2.returncode != 0:
                 raise ArboristError(f"failed to apply tracked.patch: {proc2.stderr.strip()}")
 
-    tarball_path = os.path.join(archive_path, "untracked.tar.gz")
     if os.path.isfile(tarball_path):
         with tarfile.open(tarball_path, "r:gz") as tar:
             _safe_extract(tar, target)

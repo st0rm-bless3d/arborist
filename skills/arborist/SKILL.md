@@ -38,6 +38,7 @@ It is read-only by default; the only mutating command is `arborist apply`.
 - Never run `arborist apply` without explicit human approval in the
   conversation.
 - `arborist scan` and `arborist plan` are safe and read-only; run them freely.
+- Never add `--drop-unarchived` unless the human has seen what it deletes.
 - To undo a removal, use `arborist restore <archive-path>` from
   `<archive-dir>/<repo>/<worktree>-<timestamp>/`.
 - A `.arborist-keep` file in a worktree root protects it from any plan.

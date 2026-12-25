@@ -4,6 +4,23 @@ All notable changes to Arborist are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-25
+
+### Fixed
+
+- `apply` deleted content that the archive leaves out (`node_modules`, `.venv`,
+  `target`, files over `--archive-max-file`) without saying so. It now refuses
+  the worktree and names the content. `--drop-unarchived` allows it.
+- `apply` went on when a file could not be read or was a link to a directory
+  inside an ignored directory. Links are archived; an unreadable file stops the
+  removal.
+- `restore` could write outside the worktree from a crafted archive.
+- The busy check resolves each open path once, not once per worktree.
+
+### Added
+
+- `meta.json` lists what an archive leaves out, and the audit log has the total.
+
 ## [0.1.0] - 2026-12-06
 
 ### Added

@@ -54,6 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
     apply.add_argument("--archive-dir", default="arborist-archive", help="archive root directory")
     apply.add_argument("--archive-max-file", default="200MB", help="max single file in archive (default 200MB)")
     apply.add_argument("--archive-all", action="store_true", help="archive node_modules/.venv/target and oversized files")
+    apply.add_argument(
+        "--drop-unarchived",
+        action="store_true",
+        help="delete what the archive leaves out instead of refusing the worktree",
+    )
     apply.add_argument("--max-count", type=int, default=50, help="max worktrees per run (default 50)")
     apply.add_argument("--max-bytes", default="50G", help="max total bytes per run (default 50G)")
     apply.add_argument("--json", action="store_true", help="emit JSON summary")
@@ -98,6 +103,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args.archive_dir,
                 parse_bytes(args.archive_max_file),
                 args.archive_all,
+                args.drop_unarchived,
                 args.max_count,
                 parse_bytes(args.max_bytes),
                 args.json,

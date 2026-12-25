@@ -15,10 +15,10 @@ Arborist is read-only by default. The only command that changes anything is
 Requires Python 3.10+ and `git` on `PATH`. No third-party runtime dependencies.
 
 ```sh
-pipx install .
-# or, in a virtualenv:
-python -m venv .venv && . .venv/bin/activate && pip install .
+pipx install git+https://github.com/st0rm-bless3d/arborist
 ```
+
+The package named `arborist` on PyPI is a different project.
 
 ## Commands
 
@@ -57,6 +57,7 @@ included. A `.arborist-keep` file in a worktree root always protects it.
 ```sh
 arborist apply plan.json
 arborist apply plan.json --archive-dir ./backups --archive-all
+arborist apply plan.json --drop-unarchived
 ```
 
 Re-checks every entry against live state (refusing any entry whose HEAD, dirty
@@ -64,6 +65,16 @@ state, busy state or path changed since the plan), then per entry: archives if
 required, runs `git worktree remove`, and for `merged-clean` deletes the branch
 with `git branch -d` (never `-D`). Every action is appended to
 `<archive-dir>/audit.jsonl`.
+
+An archive leaves out `node_modules`, `.venv`, `target` and files over
+`--archive-max-file` (200 MB). `apply` refuses a worktree that holds any of
+them and names them, unless you choose:
+
+- `--archive-all` puts everything in the archive.
+- `--drop-unarchived` deletes what is left out. `meta.json` lists each path with
+  its size, and the audit log has the total.
+
+A file that cannot be read always stops the removal.
 
 ### `arborist restore`
 
@@ -73,7 +84,8 @@ arborist restore ./arborist-archive/repo/name-... --path /new/location
 ```
 
 Recreates a worktree from an archive: `git worktree add` at the saved ref,
-applies the patch, extracts the tarball.
+applies the patch, extracts the tarball. An archive that would write outside the
+worktree is refused.
 
 ### `arborist prune-meta`
 
@@ -107,31 +119,25 @@ Exactly one class per worktree, first match wins:
   **only** for a locked worktree whose lock reason names a PID that is no
   longer running. Branches are deleted with `git branch -d` only.
 - Process detection fails closed: if it cannot run, `busy` is `unknown` and the
-  worktree is treated as busy.
-- Archives are reversible: `tracked.patch` (`git diff HEAD --binary`),
+  worktree is treated as busy. Without root it sees only your own processes, so
+  a worktree that another user has open is not reported as busy.
+- Archives are reversible, and `apply` refuses a worktree it cannot archive in
+  full unless told otherwise: `tracked.patch` (`git diff HEAD --binary`),
   `untracked.tar.gz` (untracked + ignored files), and a `refs/arborist/...`
   ref keeping commits reachable.
-- Per-run caps (`--max-count`, `--max-bytes`) limit blast radius.
+- Per-run caps (`--max-count`, `--max-bytes`) limit how much one run removes.
 - Exit codes: `0` ok, `1` error, `2` refused/unsafe.
 
 ## Prior art
 
-Arborist builds on the work of several existing tools and fills the gaps they
-leave for bulk, reversible cleanup of abandoned agent worktrees:
+- **[gh-reaper](https://github.com/ai-ecoverse/gh-reaper)** finds old worktrees
+  across a machine by age and size and removes them.
+- **[Worktrunk](https://github.com/max-sixty/worktrunk)** manages worktrees day to
+  day.
 
-- **[gh-reaper](https://github.com/kevinburke/gh-reaper)** (Apache-2.0) lists
-  worktrees with size, age, busy, locked, dirty, unpushed and merged checks,
-  and deletes with `--reap`. It has no archive-before-delete, no ignored-file
-  report, and no multi-repository sweep.
-- **[worktrunk](https://github.com/ggilder/worktrunk)** (`wt step prune`,
-  Apache-2.0/MIT) prunes merged branches with `--min-age`, `--dry-run`, and
-  lock/dirty skipping, but has no size, ignored-file or process checks and no
-  archive.
-
-Arborist differs by adding: a reversible archive (patch + untracked/ignored
-tarball + `refs/arborist/` ref), an ignored-file byte report, fail-closed
-process detection, a `.arborist-keep` sentinel, and a plan-then-apply workflow
-that spans multiple repositories at 500+ worktrees.
+Arborist is for the clean-up itself: it writes a plan you can read, archives
+changes, untracked and ignored files and commits before it removes anything, and
+can restore them.
 
 ## Development
 

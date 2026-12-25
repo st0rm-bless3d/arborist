@@ -96,7 +96,7 @@ def _path_size(path: str) -> int:
     return 0
 
 
-def _status_files(wt_path: str) -> (List[str], List[str], bool):
+def status_files(wt_path: str) -> (List[str], List[str], bool):
     """Return (untracked, ignored, has_tracked_changes).
 
     Uses ``git status --ignored --porcelain=v1 -z --untracked-files=all`` so
@@ -288,7 +288,7 @@ def _gather_worktree(
     wt.size_bytes, newest_mtime = _walk_size(path)
 
     # Untracked / ignored / tracked changes.
-    untracked, ignored, has_tracked = _status_files(path)
+    untracked, ignored, has_tracked = status_files(path)
     wt.untracked_files = untracked
     wt.ignored_files = ignored
     wt.has_uncommitted = has_tracked

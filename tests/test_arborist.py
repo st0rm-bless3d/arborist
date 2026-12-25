@@ -15,6 +15,8 @@ import subprocess
 import sys
 import tarfile
 
+import pytest
+
 from conftest import (
     add_worktree,
     commit_in_worktree,
@@ -341,3 +343,115 @@ def test_nothing_changes_without_apply(tmp_path):
 def test_error_exit_code(tmp_path):
     rc, out, err = run_arborist("scan", "--repo", str(tmp_path / "nope"))
     assert rc == 1
+
+
+def _plan_dirty(tmp_path, repo):
+    rc, out, err = run_arborist(
+        "plan",
+        "--repo", str(repo),
+        "--include", "has-uncommitted", "has-untracked-or-ignored", "has-unpushed",
+        "-o", str(tmp_path / "plan.json"),
+    )
+    assert rc == 0, err
+
+
+def _apply(tmp_path, *flags):
+    return run_arborist(
+        "apply", str(tmp_path / "plan.json"), "--archive-dir", str(tmp_path / "archive"), *flags
+    )
+
+
+def _worktree_with_ignored(tmp_path):
+    repo = make_repo(tmp_path)
+    wt = add_worktree(repo, tmp_path / "wt", branch="wt")
+    (wt / ".gitignore").write_text("node_modules/\npkg/target/\ncache/\n*.bin\n")
+    for rel in ("node_modules/a/index.js", "pkg/target/out.o", "cache/data.txt"):
+        (wt / rel).parent.mkdir(parents=True)
+        (wt / rel).write_text("content\n")
+    (wt / "big.bin").write_bytes(b"x" * 2048)
+    (tmp_path / "elsewhere").mkdir()
+    (wt / "cache" / "link").symlink_to(tmp_path / "elsewhere")
+    return repo, wt
+
+
+def test_apply_refuses_to_lose_content(tmp_path):
+    repo, wt = _worktree_with_ignored(tmp_path)
+    _plan_dirty(tmp_path, repo)
+    rc, out, err = _apply(tmp_path, "--archive-max-file", "1KB")
+    assert rc == 2
+    assert "would not be archived" in out and "node_modules" in out
+    assert (wt / "node_modules/a/index.js").exists() and (wt / "big.bin").exists()
+    assert git(repo, "for-each-ref", "refs/arborist").stdout == ""
+
+
+def test_archive_all_restores_everything(tmp_path):
+    repo, wt = _worktree_with_ignored(tmp_path)
+    _plan_dirty(tmp_path, repo)
+    rc, out, err = _apply(tmp_path, "--archive-max-file", "1KB", "--archive-all")
+    assert rc == 0, out + err
+    assert not wt.exists()
+    (archive,) = (tmp_path / "archive" / "repo").glob("wt-*")
+    assert json.loads((archive / "meta.json").read_text())["skipped"] == []
+    rc, out, err = run_arborist("restore", str(archive))
+    assert rc == 0, err
+    for rel in ("node_modules/a/index.js", "pkg/target/out.o", "cache/data.txt", "big.bin"):
+        assert (wt / rel).exists(), rel
+    assert os.readlink(wt / "cache" / "link") == str(tmp_path / "elsewhere")
+
+
+def test_drop_unarchived_records_what_was_left_out(tmp_path):
+    repo, wt = _worktree_with_ignored(tmp_path)
+    _plan_dirty(tmp_path, repo)
+    rc, out, err = _apply(tmp_path, "--archive-max-file", "1KB", "--drop-unarchived")
+    assert rc == 0, out + err
+    (archive,) = (tmp_path / "archive" / "repo").glob("wt-*")
+    skipped = json.loads((archive / "meta.json").read_text())["skipped"]
+    assert {item["path"] for item in skipped} == {"node_modules", "pkg/target", "big.bin"}
+    record = json.loads((tmp_path / "archive" / "audit.jsonl").read_text().splitlines()[-1])
+    assert record["skipped_bytes"] == sum(item["bytes"] for item in skipped) > 2048
+
+
+def test_unreadable_file_is_never_dropped(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path)
+    wt = add_worktree(repo, tmp_path / "wt", branch="wt")
+    (wt / "notes.txt").write_text("notes\n")
+    _plan_dirty(tmp_path, repo)
+
+    def refuse(*args, **kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(tarfile.TarFile, "add", refuse)
+    rc, out, err = _apply(tmp_path, "--drop-unarchived")
+    assert rc == 2
+    assert (wt / "notes.txt").exists()
+
+
+def _crafted_archive(tmp_path, *members):
+    repo = make_repo(tmp_path)
+    archive = tmp_path / "crafted"
+    archive.mkdir()
+    (archive / "meta.json").write_text(json.dumps(
+        {"repo": str(repo), "path": str(tmp_path / "wt"), "head": head_sha(repo), "branch": None}
+    ))
+    with tarfile.open(archive / "untracked.tar.gz", "w:gz") as tar:
+        for name, kind, link in members:
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname = kind, link
+            tar.addfile(info)
+    return archive
+
+
+@pytest.mark.parametrize("members", [
+    [("../escaped.txt", tarfile.REGTYPE, "")],
+    [("/tmp/arborist-escaped.txt", tarfile.REGTYPE, "")],
+    [("door", tarfile.SYMTYPE, ".."), ("door/escaped.txt", tarfile.REGTYPE, "")],
+    [("escaped", tarfile.SYMTYPE, "../escaped.txt"), ("escaped", tarfile.REGTYPE, "")],
+    [("copy", tarfile.LNKTYPE, "../repo/base.txt")],
+    [("pipe", tarfile.FIFOTYPE, "")],
+])
+def test_restore_stays_inside_the_worktree(tmp_path, members):
+    archive = _crafted_archive(tmp_path, *members)
+    rc, out, err = run_arborist("restore", str(archive))
+    assert rc == 1
+    assert "archive" in err
+    assert not (tmp_path / "escaped.txt").exists()

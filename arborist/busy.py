@@ -42,7 +42,7 @@ def is_linux() -> bool:
 
 
 def collect_busy_paths_linux() -> Optional[Set[str]]:
-    """Collect every absolute path that is a process cwd or open fd.
+    """Collect the resolved path of every process cwd and open fd.
 
     Returns ``None`` when ``/proc`` cannot be read (fail closed).
     """
@@ -58,7 +58,7 @@ def collect_busy_paths_linux() -> Optional[Set[str]]:
     for pid in pids:
         cwd = _readlink(f"/proc/{pid}/cwd")
         if cwd:
-            paths.add(cwd)
+            paths.add(os.path.realpath(cwd))
         fd_dir = f"/proc/{pid}/fd"
         try:
             fds = os.listdir(fd_dir)
@@ -71,21 +71,12 @@ def collect_busy_paths_linux() -> Optional[Set[str]]:
             if target.endswith(_DELETED):
                 target = target[: -len(_DELETED)]
             if os.path.isabs(target):
-                paths.add(target)
+                paths.add(os.path.realpath(target))
     return paths
 
 
-def is_path_inside(path: str, base: str, exclude: Optional[str] = None) -> bool:
-    """True when *path* equals or is under *base* (but not under *exclude*)."""
-    real_base = os.path.realpath(base)
-    real_path = os.path.realpath(path)
-    if real_path == real_base or real_path.startswith(real_base + os.sep):
-        if exclude:
-            real_exclude = os.path.realpath(exclude)
-            if real_path == real_exclude or real_path.startswith(real_exclude + os.sep):
-                return False
-        return True
-    return False
+def _inside(path: str, base: str) -> bool:
+    return path == base or path.startswith(base + os.sep)
 
 
 def is_busy_linux(worktree_path: str, busy_paths: Optional[Set[str]]) -> Optional[bool]:
@@ -93,10 +84,7 @@ def is_busy_linux(worktree_path: str, busy_paths: Optional[Set[str]]) -> Optiona
         return None
     wt_real = os.path.realpath(worktree_path)
     git_pointer = os.path.join(wt_real, ".git")
-    for path in busy_paths:
-        if is_path_inside(path, wt_real, exclude=git_pointer):
-            return True
-    return False
+    return any(_inside(p, wt_real) and not _inside(p, git_pointer) for p in busy_paths)
 
 
 def is_busy_lsof(worktree_path: str) -> Optional[bool]:

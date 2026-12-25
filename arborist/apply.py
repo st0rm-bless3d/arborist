@@ -9,7 +9,7 @@ from typing import Dict, List, Optional
 
 from .archive import audit_line, create_archive
 from .busy import collect_busy_paths_linux, is_linux
-from .discovery import gather_repo
+from .discovery import gather_repo, status_files
 from .errors import ArboristError, RefusedError
 from .git import git_text, run_git
 from .model import Worktree
@@ -70,6 +70,7 @@ def run_apply(
     archive_dir: str,
     archive_max_file: int,
     archive_all: bool,
+    drop_unarchived: bool,
     max_count: int,
     max_bytes: int,
     as_json: bool,
@@ -142,16 +143,20 @@ def run_apply(
             continue
 
         archive_dir_entry = None
+        skipped: List[dict] = []
         branch_error = None
         try:
             if entry.get("archive"):
-                archive_dir_entry = create_archive(
+                # List the files now: earlier entries may have taken a while.
+                untracked, ignored, _ = status_files(entry["path"])
+                archive_dir_entry, skipped = create_archive(
                     entry,
                     archive_dir,
                     archive_max_file,
                     archive_all,
-                    untracked_files=fresh.untracked_files,
-                    ignored_files=fresh.ignored_files,
+                    untracked_files=untracked,
+                    ignored_files=ignored,
+                    drop_unarchived=drop_unarchived,
                 )
             _remove_worktree(entry, fresh)
             branch_error = _delete_branch(entry)
@@ -181,6 +186,7 @@ def run_apply(
             "classification": entry.get("classification"),
             "archived": bool(archive_dir_entry),
             "archive_dir": archive_dir_entry,
+            "skipped_bytes": sum(item["bytes"] for item in skipped),
             "branch_deleted": branch_error is None and entry.get("classification") == "merged-clean",
             "branch_error": branch_error,
             "status": "ok",
