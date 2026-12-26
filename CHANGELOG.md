@@ -18,6 +18,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Archive directories are private. Restore accepts relative archive paths
   and rejects damaged tar files, links into the checkout and attempts to
   replace existing files or Git metadata.
+- CI requests read-only repository access and removes checkout credentials
+  before installing dependencies and running tests.
 
 ## [0.2.0] - 2026-12-25
 
