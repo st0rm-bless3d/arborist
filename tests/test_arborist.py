@@ -113,8 +113,7 @@ def test_locked_dead_pid(tmp_path):
     w = find(scan_json(repo), "lockeddead")
     assert w["locked"] is True
     assert w["lock_pid_state"] == "dead"
-    # A dead-PID lock does not block removal; it falls through to merged-clean.
-    assert w["classification"] == "merged-clean"
+    assert w["classification"] == "locked"
 
 
 def test_locked_live_pid(tmp_path):
@@ -236,7 +235,8 @@ def test_archive_contents(tmp_path):
     rc, out, err = run_arborist(
         "apply", str(tmp_path / "plan.json"), "--archive-dir", str(tmp_path / "archive")
     )
-    assert rc == 0, err
+    assert rc == 2, out + err
+    assert wt.exists()
 
     archives = list((tmp_path / "archive" / "repo").glob("wt-*"))
     assert len(archives) == 1
@@ -259,7 +259,7 @@ def test_archive_contents(tmp_path):
     assert meta["ref"] in refs
 
     audit = (tmp_path / "archive" / "audit.jsonl").read_text()
-    assert '"action": "remove"' in audit
+    assert '"action": "refuse"' in audit
     assert str(wt) in audit
 
 
@@ -280,7 +280,8 @@ def test_restore_round_trip(tmp_path):
     rc, out, err = run_arborist(
         "apply", str(tmp_path / "plan.json"), "--archive-dir", str(tmp_path / "archive")
     )
-    assert rc == 0, err
+    assert rc == 2, out + err
+    assert wt.exists()
 
     archives = list((tmp_path / "archive" / "repo").glob("wt-*"))
     assert len(archives) == 1
@@ -310,6 +311,7 @@ def test_max_bytes_cap(tmp_path):
     (repo / "big.bin").write_bytes(b"x" * 5000)
     git(repo, "add", "big.bin")
     git(repo, "commit", "-q", "-m", "big")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
     add_worktree(repo, tmp_path / "w1", branch="b1")
     add_worktree(repo, tmp_path / "w2", branch="b2")
 
@@ -388,11 +390,12 @@ def test_archive_all_restores_everything(tmp_path):
     repo, wt = _worktree_with_ignored(tmp_path)
     _plan_dirty(tmp_path, repo)
     rc, out, err = _apply(tmp_path, "--archive-max-file", "1KB", "--archive-all")
-    assert rc == 0, out + err
-    assert not wt.exists()
+    assert rc == 2, out + err
+    assert wt.exists()
     (archive,) = (tmp_path / "archive" / "repo").glob("wt-*")
     assert json.loads((archive / "meta.json").read_text())["skipped"] == []
-    rc, out, err = run_arborist("restore", str(archive))
+    wt = tmp_path / "restored"
+    rc, out, err = run_arborist("restore", str(archive), "--path", str(wt))
     assert rc == 0, err
     for rel in ("node_modules/a/index.js", "pkg/target/out.o", "cache/data.txt", "big.bin"):
         assert (wt / rel).exists(), rel
@@ -403,7 +406,8 @@ def test_drop_unarchived_records_what_was_left_out(tmp_path):
     repo, wt = _worktree_with_ignored(tmp_path)
     _plan_dirty(tmp_path, repo)
     rc, out, err = _apply(tmp_path, "--archive-max-file", "1KB", "--drop-unarchived")
-    assert rc == 0, out + err
+    assert rc == 2, out + err
+    assert (wt / "big.bin").exists()
     (archive,) = (tmp_path / "archive" / "repo").glob("wt-*")
     skipped = json.loads((archive / "meta.json").read_text())["skipped"]
     assert {item["path"] for item in skipped} == {"node_modules", "pkg/target", "big.bin"}
@@ -455,3 +459,152 @@ def test_restore_stays_inside_the_worktree(tmp_path, members):
     assert rc == 1
     assert "archive" in err
     assert not (tmp_path / "escaped.txt").exists()
+
+@pytest.mark.parametrize("kind", ["staged", "unstaged", "untracked", "ignored", "unpushed", "detached"])
+def test_apply_refuses_local_work_even_with_matching_plan(tmp_path, kind):
+    repo = make_repo(tmp_path)
+    wt = add_worktree(repo, tmp_path / "wt", branch="wt")
+    if kind == "detached":
+        git(wt, "switch", "--detach")
+    if kind in {"unpushed", "detached"}:
+        commit_in_worktree(wt, "work", "keep", "local work")
+    elif kind == "ignored":
+        (repo / ".git" / "info" / "exclude").write_text("work\n")
+        (wt / "work").write_text("keep")
+    elif kind == "untracked":
+        (wt / "work").write_text("keep")
+    else:
+        (wt / "base.txt").write_text("keep")
+        if kind == "staged":
+            git(wt, "add", "base.txt")
+    _plan_dirty(tmp_path, repo)
+    plan_file = tmp_path / "plan.json"
+    plan = json.loads(plan_file.read_text())
+    plan["entries"][0]["archive"] = False
+    plan_file.write_text(json.dumps(plan))
+    rc, out, err = _apply(tmp_path, "--drop-unarchived")
+    assert rc == 2, out + err
+    assert (wt / "base.txt").exists()
+
+
+def test_merge_into_local_default_is_not_a_push(tmp_path):
+    repo = make_repo(tmp_path)
+    wt = add_worktree(repo, tmp_path / "wt", branch="wt")
+    commit_in_worktree(wt, "work", "keep", "local work")
+    git(repo, "merge", "--ff-only", "wt")
+    assert find(scan_json(repo), "wt")["classification"] == "has-unpushed"
+
+
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+def test_apply_refuses_hidden_changes(tmp_path, flag):
+    repo = make_repo(tmp_path)
+    wt = add_worktree(repo, tmp_path / "wt", branch="wt")
+    assert run_arborist("plan", "--repo", str(repo), "-o", str(tmp_path / "plan.json"))[0] == 0
+    git(wt, "update-index", flag, "base.txt")
+    (wt / "base.txt").write_text("keep")
+    rc, out, err = _apply(tmp_path)
+    assert rc == 2, out + err
+    assert (wt / "base.txt").read_text() == "keep"
+
+
+@pytest.mark.parametrize("mode", ["apply", "prune-meta"])
+@pytest.mark.parametrize("kind", ["staged", "unpushed", "clean"])
+def test_missing_worktree_metadata(tmp_path, mode, kind):
+    repo = make_repo(tmp_path)
+    wt = add_worktree(repo, tmp_path / "gone", branch="gone")
+    if kind == "unpushed":
+        git(wt, "switch", "--detach")
+    if kind == "staged":
+        (wt / "base.txt").write_text("keep")
+        git(wt, "add", "base.txt")
+    elif kind == "unpushed":
+        commit_in_worktree(wt, "work", "keep", "local work")
+    shutil.rmtree(wt)
+    if mode == "apply":
+        assert run_arborist("plan", "--repo", str(repo), "-o", str(tmp_path / "plan.json"))[0] == 0
+        rc, out, err = _apply(tmp_path, "--json")
+        if kind == "clean":
+            assert not json.loads(out)["results"][0]["branch_deleted"]
+    else:
+        rc, out, err = run_arborist("prune-meta", "--repo", str(repo), "--apply")
+    assert rc == (0 if kind == "clean" else 2), out + err
+    assert (str(wt) in git(repo, "worktree", "list").stdout) == (kind != "clean")
+
+
+def test_apply_matches_branch_before_removing(tmp_path):
+    repo = make_repo(tmp_path)
+    wt = add_worktree(repo, tmp_path / "wt", branch="wt")
+    assert run_arborist("plan", "--repo", str(repo), "-o", str(tmp_path / "plan.json"))[0] == 0
+    git(wt, "switch", "-c", "other")
+    rc, out, err = _apply(tmp_path)
+    assert rc == 2, out + err
+    assert (wt / "base.txt").exists()
+    assert git(repo, "branch", "--list", "wt").stdout
+
+
+def test_apply_removes_pushed_clean_worktree(tmp_path):
+    repo = make_repo(tmp_path)
+    wt = add_worktree(repo, tmp_path / "wt", branch="wt")
+    assert run_arborist("plan", "--repo", str(repo), "-o", str(tmp_path / "plan.json"))[0] == 0
+    rc, out, err = _apply(tmp_path)
+    assert rc == 0, out + err
+    assert not wt.exists()
+    assert not git(repo, "branch", "--list", "wt").stdout
+
+
+@pytest.mark.parametrize("kind", ["directory", "log"])
+def test_apply_rejects_archive_symlinks(tmp_path, kind):
+    repo = make_repo(tmp_path)
+    wt = add_worktree(repo, tmp_path / "wt", branch="wt")
+    assert run_arborist("plan", "--repo", str(repo), "-o", str(tmp_path / "plan.json"))[0] == 0
+    archive = tmp_path / "archive"
+    elsewhere = tmp_path / "other"
+    elsewhere.mkdir()
+    log = elsewhere / "audit.jsonl"
+    log.write_text("keep")
+    if kind == "directory":
+        archive.symlink_to(elsewhere)
+    else:
+        archive.mkdir()
+        (archive / "audit.jsonl").symlink_to(log)
+    rc, out, err = _apply(tmp_path)
+    assert rc == 2, out + err
+    assert log.read_text() == "keep"
+    assert wt.exists()
+
+
+def test_renamed_path_is_not_untracked_input(tmp_path):
+    repo = make_repo(tmp_path)
+    wt = add_worktree(repo, tmp_path / "wt", branch="wt")
+    commit_in_worktree(wt, "?? notes", "notes", "notes")
+    git(wt, "mv", "?? notes", "renamed")
+    assert not find(scan_json(repo), "wt")["has_untracked_or_ignored"]
+
+
+def test_apply_refuses_commit_during_scan(tmp_path, monkeypatch):
+    import arborist.discovery as discovery
+
+    repo = make_repo(tmp_path)
+    wt = add_worktree(repo, tmp_path / "wt", detached=True)
+    assert run_arborist("plan", "--repo", str(repo), "-o", str(tmp_path / "plan.json"))[0] == 0
+    walk_size = discovery._walk_size
+
+    def commit_during_walk(path):
+        commit_in_worktree(wt, "work", "keep", "local work")
+        return walk_size(path)
+
+    monkeypatch.setattr(discovery, "_walk_size", commit_during_walk)
+    rc, out, err = _apply(tmp_path)
+    assert rc == 2, out + err
+    assert (wt / "work").read_text() == "keep"
+
+
+def test_plan_refuses_an_output_link(tmp_path):
+    repo = make_repo(tmp_path)
+    target = tmp_path / "other"
+    target.write_text("keep")
+    output = repo / "plan.json"
+    output.symlink_to(target)
+    rc, out, err = run_arborist("plan", "--repo", str(repo), "-o", str(output))
+    assert rc == 2, out + err
+    assert target.read_text() == "keep"

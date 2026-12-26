@@ -35,6 +35,7 @@ def make_repo(tmp_path: Path, name: str = "repo") -> Path:
     (repo / "base.txt").write_text("base\n")
     git(repo, "add", ".")
     git(repo, "commit", "-q", "-m", "base")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
     return repo
 
 

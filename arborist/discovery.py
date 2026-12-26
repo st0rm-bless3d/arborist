@@ -11,11 +11,12 @@ import os
 import re
 import stat
 import time
+from pathlib import Path
 from typing import Dict, List, Optional, Set
 
 from .busy import detect_busy, is_linux, collect_busy_paths_linux
 from .errors import ArboristError
-from .git import git_text, git_ok, run_git
+from .git import git_bytes, git_text, git_ok, run_git
 from .model import Worktree
 
 _PID_RE = re.compile(r"\b(\d+)\b")
@@ -36,11 +37,12 @@ def _common_dir_and_repo(repo_path: str) -> (str, str, str):
     return common_dir, repo_root, repo_name
 
 
-def _parse_worktree_list(text: str) -> List[Dict[str, str]]:
+def worktree_records(repo_path: str) -> List[Dict[str, str]]:
+    text = os.fsdecode(git_bytes(["worktree", "list", "--porcelain", "-z"], cwd=repo_path))
     records: List[Dict[str, str]] = []
     current: Dict[str, str] = {}
-    for line in text.splitlines():
-        if line.strip() == "":
+    for line in text.split("\0"):
+        if not line:
             if current:
                 records.append(current)
                 current = {}
@@ -102,16 +104,21 @@ def status_files(wt_path: str) -> (List[str], List[str], bool):
     Uses ``git status --ignored --porcelain=v1 -z --untracked-files=all`` so
     ignored and untracked files are listed individually.
     """
-    out = git_text(
+    proc = run_git(
         [
             "status",
+            "--ignore-submodules=none",
+            "--no-renames",
             "--ignored",
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
         ],
-        cwd=wt_path,
+        cwd=wt_path, binary=True,
     )
+    if proc.stderr:
+        raise ArboristError(f"cannot verify all files in {wt_path}")
+    out = os.fsdecode(proc.stdout)
     untracked: List[str] = []
     ignored: List[str] = []
     has_tracked = False
@@ -128,6 +135,10 @@ def status_files(wt_path: str) -> (List[str], List[str], bool):
             ignored.append(path)
         else:
             has_tracked = True
+    if not has_tracked:
+        # Git status can omit paths marked assume-unchanged or skip-worktree.
+        index = git_bytes(["ls-files", "-v", "-z"], cwd=wt_path)
+        has_tracked = any(row and not row.startswith(b"H ") for row in index.split(b"\0"))
     return untracked, ignored, has_tracked
 
 
@@ -216,20 +227,22 @@ def _compute_merged(wt: Worktree, default_ref: Optional[str], git_cwd: str) -> N
     )
 
 
-def _compute_has_unpushed(
-    wt: Worktree, default_ref: Optional[str], git_cwd: str
-) -> None:
-    # Reachable from any remote-tracking branch?
-    proc = run_git(["branch", "-r", "--contains", wt.head], cwd=git_cwd, check=False)
-    if proc.returncode == 0 and proc.stdout.strip():
-        wt.has_unpushed = False
-        return
-    if default_ref and git_ok(
-        ["merge-base", "--is-ancestor", wt.head, default_ref], cwd=git_cwd
-    ):
-        wt.has_unpushed = False
-        return
-    wt.has_unpushed = True
+def _missing_index_changed(common_dir: str, wt: Worktree) -> bool:
+    """A missing checkout can still have staged changes in its private index."""
+    try:
+        for admin in (Path(common_dir) / "worktrees").iterdir():
+            pointer = os.fsdecode((admin / "gitdir").read_bytes()).removesuffix("\n")
+            if not os.path.isabs(pointer):
+                pointer = os.path.abspath(admin / pointer)
+            if pointer == os.path.join(wt.path, ".git"):
+                return not (admin / "index").is_file() or not git_ok(
+                    [f"--git-dir={admin}", f"--work-tree={wt.repo}",
+                     "diff-index", "--cached", "--quiet", wt.head, "--"],
+                    cwd=wt.repo,
+                )
+    except OSError:
+        pass
+    return True
 
 
 def _lock_pid_state(reason: Optional[str]) -> Optional[str]:
@@ -272,16 +285,16 @@ def _gather_worktree(
         prunable=("prunable" in raw) or (not os.path.isdir(path)),
     )
 
-    # Run repo-level git commands from the worktree if it exists, otherwise
-    # from the common repo root (which always exists).
-    git_cwd = path if os.path.isdir(path) else repo_root
+    git_cwd = repo_root
+    _compute_ahead_behind(wt, default_ref, git_cwd)
+    _compute_merged(wt, default_ref, git_cwd)
+    # A local merge alone says nothing about whether a commit was pushed.
+    proc = run_git(["branch", "-r", "--contains", wt.head], cwd=git_cwd, check=False)
+    wt.has_unpushed = bool(proc.returncode or not proc.stdout.strip())
+    wt.busy = detect_busy(path, busy_paths)
 
-    if wt.prunable or not os.path.isdir(path):
-        # Directory is gone: nothing to walk or report.
-        _compute_ahead_behind(wt, default_ref, git_cwd)
-        _compute_merged(wt, default_ref, git_cwd)
-        _compute_has_unpushed(wt, default_ref, git_cwd)
-        wt.busy = detect_busy(path, busy_paths)
+    if wt.prunable:
+        wt.has_uncommitted = os.path.lexists(path) or _missing_index_changed(common_dir, wt)
         return wt
 
     # Size on disk + newest file mtime (both exclude .git).
@@ -308,10 +321,6 @@ def _gather_worktree(
     candidates = [c for c in (newest_mtime, last_commit) if c is not None]
     wt.last_activity = max(candidates) if candidates else None
 
-    _compute_ahead_behind(wt, default_ref, git_cwd)
-    _compute_merged(wt, default_ref, git_cwd)
-    _compute_has_unpushed(wt, default_ref, git_cwd)
-    wt.busy = detect_busy(path, busy_paths)
     return wt
 
 
@@ -327,7 +336,7 @@ def classify(wt: Worktree, min_age_seconds: float) -> str:
     """Assign exactly one classification (first match wins)."""
     if wt.busy is None or wt.busy is True:
         return "busy"
-    if wt.effectively_locked:
+    if wt.locked:
         return "locked"
     if wt.prunable:
         return "prunable-missing"
@@ -345,7 +354,8 @@ def classify(wt: Worktree, min_age_seconds: float) -> str:
 
 
 def gather_repo(
-    repo_path: str, min_age_seconds: float, busy_paths: Optional[Set[str]]
+    repo_path: str, min_age_seconds: float, busy_paths: Optional[Set[str]],
+    *, only_path: Optional[str] = None, prunable_only: bool = False,
 ) -> List[Worktree]:
     """Discover and gather every non-main worktree of one repository."""
     if not os.path.isdir(repo_path):
@@ -354,15 +364,16 @@ def gather_repo(
     if not git_ok(["rev-parse", "--is-inside-work-tree"], cwd=repo_path):
         raise ArboristError(f"not a git worktree: {repo_path}")
 
-    porcelain = git_text(["worktree", "list", "--porcelain"], cwd=repo_path)
-    records = _parse_worktree_list(porcelain)
+    records = worktree_records(repo_path)
     common_dir, repo_root, repo_name = _common_dir_and_repo(repo_path)
     default_ref = resolve_default_ref(repo_path)
 
     worktrees: List[Worktree] = []
     for raw in records:
         wt_path = raw.get("worktree")
-        if not wt_path:
+        if not wt_path or (only_path is not None and wt_path != only_path):
+            continue
+        if prunable_only and "prunable" not in raw:
             continue
         if _is_main_worktree(wt_path, common_dir):
             continue

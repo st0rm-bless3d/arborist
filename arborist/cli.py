@@ -9,6 +9,7 @@ from typing import List, Optional
 from . import __version__
 from .apply import run_apply
 from .errors import ArboristError, RefusedError
+from .model import DEFAULT_INCLUDE
 from .plan import run_plan
 from .prune import run_prune
 from .restore import run_restore
@@ -42,14 +43,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--include",
         nargs="+",
         default=None,
-        help="classes to include (default: merged-clean abandoned-clean prunable-missing)",
+        help="classes to include. Local work can only be archived (default: merged-clean abandoned-clean prunable-missing)",
     )
     plan.add_argument("--max-count", type=int, default=50, help="max worktrees per plan (default 50)")
     plan.add_argument("--max-bytes", default="50G", help="max total bytes per plan (default 50G)")
     plan.add_argument("-o", "--output", required=True, help="plan file to write")
     plan.add_argument("--json", action="store_true", help="also print the plan as JSON to stdout")
 
-    apply = sub.add_parser("apply", help="apply a plan: archive, remove, delete branches")
+    apply = sub.add_parser("apply", help="archive local work and remove clean, pushed worktrees")
     apply.add_argument("plan_file", help="plan.json produced by 'arborist plan'")
     apply.add_argument("--archive-dir", default="arborist-archive", help="archive root directory")
     apply.add_argument("--archive-max-file", default="200MB", help="max single file in archive (default 200MB)")
@@ -57,7 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
     apply.add_argument(
         "--drop-unarchived",
         action="store_true",
-        help="delete what the archive leaves out instead of refusing the worktree",
+        help="omit skipped files from the archive and keep the worktree",
     )
     apply.add_argument("--max-count", type=int, default=50, help="max worktrees per run (default 50)")
     apply.add_argument("--max-bytes", default="50G", help="max total bytes per run (default 50G)")
@@ -68,7 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
     restore.add_argument("--path", default=None, help="target path (default: original path)")
     restore.add_argument("--json", action="store_true", help="emit JSON")
 
-    prune = sub.add_parser("prune-meta", help="run 'git worktree prune' (dry-run unless --apply)")
+    prune = sub.add_parser("prune-meta", help="check missing worktree metadata (dry-run unless --apply)")
     prune.add_argument("--repo", action="append", default=None, help="repository path (repeatable)")
     prune.add_argument("--apply", action="store_true", help="actually prune metadata")
     prune.add_argument("--json", action="store_true", help="emit JSON")
@@ -91,7 +92,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return run_plan(
                 _repos(args.repo),
                 parse_duration(args.min_age),
-                args.include or ["merged-clean", "abandoned-clean", "prunable-missing"],
+                args.include or list(DEFAULT_INCLUDE),
                 args.max_count,
                 parse_bytes(args.max_bytes),
                 args.output,

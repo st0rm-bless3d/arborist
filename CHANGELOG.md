@@ -4,6 +4,18 @@ All notable changes to Arborist are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-25
+
+### Fixed
+
+- `apply` keeps worktrees with local changes, untracked or ignored files,
+  unpushed commits or a Git lock. Explicit archive requests still create
+  archives and report the refused removal with exit code 2.
+- `prune-meta --apply` and `apply` keep missing worktree metadata when the
+  index has staged changes or the commit is missing from remote-tracking refs.
+- Plans and audit logs refuse linked output files. A rename in Git status
+  no longer adds an unrelated path to an archive.
+
 ## [0.2.0] - 2026-12-25
 
 ### Fixed
