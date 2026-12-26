@@ -42,6 +42,11 @@ the original worktree and returns 2. Use the printed directory as `$archive`
 for `restore`. If files would be left out, choose
 `--archive-all` or `--drop-unarchived` to create the archive.
 
+Restore only trusted archives. Their metadata chooses a repository and a
+default destination. The untracked files in an archive cannot overwrite
+checked-out files or Git metadata. Restore preserves symbolic links without
+following them.
+
 `prune-meta` lists missing worktrees. With `--apply`, it checks each one
 before removing metadata. Staged changes, an unreadable index or unpushed
 commits prevent removal.

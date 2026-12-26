@@ -15,6 +15,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   index has staged changes or the commit is missing from remote-tracking refs.
 - Plans and audit logs refuse linked output files. A rename in Git status
   no longer adds an unrelated path to an archive.
+- Archive directories are private. Restore accepts relative archive paths
+  and rejects damaged tar files, links into the checkout and attempts to
+  replace existing files or Git metadata.
 
 ## [0.2.0] - 2026-12-25
 

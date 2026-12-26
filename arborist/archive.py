@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import stat
 import tarfile
 import time
+from contextlib import nullcontext
 from typing import Dict, List, Optional, Tuple
 
 from .errors import ArboristError
@@ -119,7 +121,7 @@ def create_archive(
         total = sum(item["bytes"] for item in skipped)
         raise ArboristError(
             f"{total} bytes would not be archived: {shown}{more}; "
-            "use --archive-all to keep them or --drop-unarchived to delete them"
+            "use --archive-all to keep them or --drop-unarchived to omit them"
         )
 
     timestamp = make_timestamp()
@@ -127,8 +129,14 @@ def create_archive(
     token = f"{worktree_name}-{timestamp}"
 
     repo_name = sanitize_name(entry["repo_name"])
-    out_dir = os.path.join(archive_dir, repo_name, token)
-    os.makedirs(out_dir, exist_ok=True)
+    repo_dir = os.path.join(archive_dir, repo_name)
+    if os.path.islink(repo_dir):
+        raise ArboristError(f"archive directory is a link: {repo_dir}")
+    out_dir = os.path.join(repo_dir, token)
+    try:
+        os.makedirs(out_dir, mode=0o700)
+    except OSError as exc:
+        raise ArboristError(f"cannot create archive directory: {exc}") from exc
 
     ref = f"refs/arborist/{token}"
     # Keep the commits reachable via a ref before anything else happens.
@@ -172,33 +180,49 @@ def load_meta(archive_path: str) -> Dict:
         return json.load(fh)
 
 
-def _check_members(tar: tarfile.TarFile) -> None:
+def _checked_members(tar: tarfile.TarFile) -> List[tarfile.TarInfo]:
     """Refuse an archive that names anything outside the worktree."""
-    for member in tar.getmembers():
-        names = [member.name] + ([member.linkname] if member.islnk() else [])
-        for name in names:
-            if os.path.isabs(name) or ".." in name.replace("\\", "/").split("/"):
-                raise ArboristError(f"unsafe path in archive: {name!r}")
-        if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
+    members = tar.getmembers()
+    regular = set()
+    for member in members:
+        parts = member.name.lower().replace("\\", "/").split("/")
+        if os.path.isabs(member.name) or ".." in parts or ".git" in parts:
+            raise ArboristError(f"unsafe path in archive: {member.name!r}")
+        if member.isreg():
+            regular.add(member.name)
+        elif member.islnk():
+            if member.linkname not in regular:
+                raise ArboristError(f"hard link does not name a file in the archive: {member.linkname!r}")
+        elif not (member.isdir() or member.issym()):
             raise ArboristError(f"unsupported file type in archive: {member.name!r}")
+    return members
 
 
-def _safe_extract(tar: tarfile.TarFile, dest: str) -> None:
-    """Extract without following a link that leads out of *dest*."""
-    _check_members(tar)
-    dest_real = os.path.realpath(dest)
-    trusted = {"filter": "fully_trusted"} if hasattr(tarfile, "fully_trusted_filter") else {}
-    for member in tar.getmembers():
-        for name in [member.name] + ([member.linkname] if member.islnk() else []):
-            path = os.path.join(dest_real, name)
-            parent = os.path.realpath(os.path.dirname(path))
-            if os.path.commonpath([dest_real, parent]) != dest_real or os.path.islink(path):
-                raise ArboristError(f"archive path passes through a link: {name!r}")
-        tar.extract(member, dest_real, **trusted)
+def _extract_checked(tar: tarfile.TarFile, members: List[tarfile.TarInfo], dest: str) -> None:
+    """Restore only new files. Keep symlinks as links and never follow them."""
+    dest = os.path.realpath(dest)
+    for member in members:
+        path = os.path.normpath(os.path.join(dest, member.name))
+        parent = os.path.dirname(path)
+        if os.path.realpath(parent) != parent or os.path.islink(path):
+            raise ArboristError(f"archive path passes through a link: {member.name!r}")
+        os.makedirs(parent, exist_ok=True)
+        if member.isdir():
+            os.makedirs(path, exist_ok=True)
+        elif member.issym():
+            os.symlink(member.linkname, path)
+        elif member.islnk():
+            os.link(os.path.join(dest, member.linkname), path)
+        else:
+            with tar.extractfile(member) as source, open(path, "xb") as target:
+                shutil.copyfileobj(source, target)
+                os.fchmod(target.fileno(), member.mode & 0o777)
+            os.utime(path, (member.mtime, member.mtime))
 
 
 def restore_archive(archive_path: str, target_path: Optional[str] = None) -> str:
     """Recreate a worktree from an archive; return the restored path."""
+    archive_path = os.path.abspath(archive_path)
     meta = load_meta(archive_path)
     repo = meta.get("repo")
     if not repo or not os.path.isdir(repo):
@@ -206,18 +230,27 @@ def restore_archive(archive_path: str, target_path: Optional[str] = None) -> str
     if not git_ok(["rev-parse", "--is-inside-work-tree"], cwd=repo):
         raise ArboristError(f"archive repository is not a git worktree: {repo!r}")
 
-    target = os.path.abspath(target_path or meta.get("path"))
+    target = target_path or meta.get("path")
     if not target:
         raise ArboristError("archive has no path and no --path was given")
 
+    target = os.path.abspath(target)
     if os.path.exists(target) and os.listdir(target):
         raise ArboristError(f"refusing to restore over non-empty path: {target}")
 
     tarball_path = os.path.join(archive_path, "untracked.tar.gz")
-    if os.path.isfile(tarball_path):
-        with tarfile.open(tarball_path, "r:gz") as tar:
-            _check_members(tar)
+    try:
+        with tarfile.open(tarball_path, "r:gz") if os.path.isfile(tarball_path) else nullcontext() as tar:
+            members = _checked_members(tar) if tar else []
+            _checkout(meta, repo, target, os.path.join(archive_path, "tracked.patch"))
+            if tar:
+                _extract_checked(tar, members, target)
+    except (OSError, EOFError, tarfile.TarError) as exc:
+        raise ArboristError(f"cannot restore archive: {exc}") from exc
+    return target
 
+
+def _checkout(meta: dict, repo: str, target: str, patch_path: str) -> None:
     # Resolve the saved ref (preferred) or fall back to the saved commit.
     ref = meta.get("ref")
     commit = meta.get("head")
@@ -235,16 +268,9 @@ def restore_archive(archive_path: str, target_path: Optional[str] = None) -> str
     else:
         git_text(["worktree", "add", target, checkout], cwd=repo)
 
-    patch_path = os.path.join(archive_path, "tracked.patch")
     if os.path.isfile(patch_path) and os.path.getsize(patch_path) > 0:
         proc = run_git(["apply", patch_path], cwd=target, check=False)
         if proc.returncode != 0:
             proc2 = run_git(["apply", "--3way", patch_path], cwd=target, check=False)
             if proc2.returncode != 0:
                 raise ArboristError(f"failed to apply tracked.patch: {proc2.stderr.strip()}")
-
-    if os.path.isfile(tarball_path):
-        with tarfile.open(tarball_path, "r:gz") as tar:
-            _safe_extract(tar, target)
-
-    return target
