@@ -38,5 +38,3 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `arborist prune-meta`: wraps `git worktree prune` (dry-run by default).
 - Package layout installable with `pipx install .`, Apache-2.0 license,
   pytest suite, and GitHub Actions CI (Python 3.10 and 3.12).
-- `skills/arborist/SKILL.md` agent guidance: scan and plan, show the plan to a
-  human, never `apply` without explicit approval.
